@@ -1,13 +1,23 @@
+/*
+ * SwitchesDP.cpp
+ *
+ *  Created on: 15 de mai. de 2024
+ *      Author: jfvg
+ */
+
 #include <iostream>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <boost/graph/adjacency_list.hpp>
+#include <unordered_map>
 #include <vector>
 #include <limits>
+#include <cmath>
 #include <chrono>
 #include <iomanip>
 #include <tsl/sparse_map.h>
+
 
 
 #include "../exceptions/restexception.h"
@@ -20,9 +30,8 @@
 #include "switchesdp.h"
 
 
+//ENABLE DP_PC, COMMENT THE LINE BELOW TO RUN DP-n2m2
 #define HYBRID_SEARCH_ON
-
-
 
 using namespace std;
 
@@ -44,18 +53,27 @@ double SwitchesDP::computeENSTilde(Vertex &i, Vertex &j, unsigned k) {
 	unsigned long key = hash(tree.getNodeIndex(i), tree.getNodeIndex(j), k);
 	tsl::sparse_map<unsigned long, float>::const_iterator mapIt =
 			memoENStilde.find(key);
+
 	recursionTilde++;
+
 	if (mapIt == memoENStilde.end()) {
+		uniquedpstate ++;
+
 		// no more branches
 		if (tree.getNextSibling(j) == TreeGraph::null_vertex()) {
 			sol = computeENS(i, j, k);
 		} else {
-
+			// Count only nontrivial sibling-allocation subproblems.
+			++numSolved;
+			numExhaustive += k + 1;
 			#ifdef HYBRID_SEARCH_ON
 			//Complexity O(log k) for the ternary search of the best projection
 			int l = 0;
 			int r = k;
 			while (r > l) {
+
+				numPredictor++;
+				numPredictor++;
 
 				//Find the mid1 and mid2
 				int m1 = l + (r - l) / 3;
@@ -70,14 +88,18 @@ double SwitchesDP::computeENSTilde(Vertex &i, Vertex &j, unsigned k) {
 					r = m2 - 1;
 
 			}
+			// Include the evaluation of the predicted split (initial incumbent).
+			++numPredictor;
 			sol = computeENS(i, j, r) + computeENSTilde(i, tree.getNextSibling(j), k - r);
 
+			double bestPred = sol;//to compare if the predictor already found the optimum
 			double best = sol;
 			int firstIndex = r;
 			int bestIndex = r;
 
 			// explore to the right of local minimum
 			for (int right = firstIndex+1; right <= k && (computeENS(i, j, k) + computeENSTilde(i, tree.getNextSibling(j), k-right) < best); right++) {
+				numCorrective++;
 				double now = computeENS(i, j, right) + computeENSTilde(i, tree.getNextSibling(j), k - right);
 				if (best > now) {
 					best = now;
@@ -87,6 +109,7 @@ double SwitchesDP::computeENSTilde(Vertex &i, Vertex &j, unsigned k) {
 
 			// explore to the left or local minimum
 			for (int left = firstIndex-1; left >= 0 && (computeENS(i, j, left) + computeENSTilde(i, tree.getNextSibling(j), k) < best); left--) {
+				numCorrective++;
 				double now = computeENS(i, j, left) + computeENSTilde(i, tree.getNextSibling(j), k - left);
 				if (best > now) {
 					best = now;
@@ -94,7 +117,13 @@ double SwitchesDP::computeENSTilde(Vertex &i, Vertex &j, unsigned k) {
 				}
 			}
 
+			if (std::abs(best-bestPred) < std::numeric_limits<double>::epsilon())
+				numOptPredictor++;
+
+			// Final reevaluation after the search: not included in P or C.
+			// Exactly one such reevaluation per nontrivial split search.
 			sol = computeENS(i, j, bestIndex) + computeENSTilde(i, tree.getNextSibling(j), k - bestIndex);
+
 			#else
 			// Complexity O(k) for the linear search of the best projection
 			sol = std::numeric_limits<double>::max();
@@ -122,10 +151,10 @@ double SwitchesDP::computeENS(Vertex &i, Vertex &j, unsigned k) {
 	unsigned long key = hash(tree.getNodeIndex(i), tree.getNodeIndex(j), k);
 	tsl::sparse_map<unsigned long, float>::const_iterator mapIt =
 			memoENS.find(key);
-//	std::unordered_map<unsigned long, float>::const_iterator mapIt =
-//				memoENS.find(key);
+
 	recursion++;
 	if (mapIt == memoENS.end()) {
+		uniquedpstate ++;
 		unsigned degree = tree.getOutDegree(j);
 		// if current node is the root or it is a substation, then its
 		// preceding arc already contains a switch (circuit breaker).
@@ -281,24 +310,60 @@ void SwitchesDP::recoverSwitches(Vertex &i, Vertex &j, unsigned k) {
 
 }
 
+
 void SwitchesDP::run(unsigned kmax) {
-	double ENDmin = computeENS(tree.getRoot(), tree.getRoot(), kmax);
-	std::cout << "k = " << kmax << " \t END = " << ENDmin << std::endl;
-	recoverSwitches(tree.getRoot(), tree.getRoot(), kmax);
-	std::cout << "switches in arcs: " << switches.size() << std::endl;
-//	std::copy(switches.begin(), switches.end(),
-//					std::ostream_iterator<Edge>(std::cout, ", "));
-	for(unsigned k = 0; k < switches.size(); k++)
-		//std::cout << tree.getArc(switches[k]).getNumber() << endl;
-		std::cout <<  tree.getArc(switches[k]).getSource() << "\t" <<  tree.getArc(switches[k]).getTarget() << endl;
+	auto start = std::chrono::high_resolution_clock::now();
+	auto stop = std::chrono::high_resolution_clock::now();
+	auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+			stop - start);
+	std::vector<unsigned> switches;
+	//for (unsigned k = 0; k < kmax && duration.count() < limit_time * 1000;
+	//		k++) {
+	auto partialstart = std::chrono::high_resolution_clock::now();
+	double minENS = computeENS(tree.getRoot(), tree.getRoot(), kmax);
+	stop = std::chrono::high_resolution_clock::now();
+	auto partialduration =
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+					stop - partialstart);
+	duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+			stop - start);
+
+	std::cout << fixed << std::setprecision(2) << "k = " << kmax << " \t ENS = "
+			<< minENS; //<< endl;
+//		recoverSwitches(tree.getRoot(), tree.getRoot(), k);
+//		std::cout << " switches in: ";
+//		std::cout << " : ";
+//		std::copy(switches.begin(), switches.end(),
+//				std::ostream_iterator<Edge>(std::cout, ", "));
+	std::cout << std::setprecision(3) << " time: "
+			<< partialduration.count() / 1000.0 << " secs" << endl;
+//				<< "memoENS.size(): " << memoENS.size()  << " memoENStilde.size(): " << memoENStilde.size() << endl;
+	//recoverSwitches(tree.getRoot(), tree.getRoot(), k);
+
+	//std::cout << "switches in arcs: " << switches.size() << std::endl;
+	//	std::copy(switches.begin(), switches.end(),
+	//					std::ostream_iterator<Edge>(std::cout, ", "));
+	//for(unsigned k = 0; k < switches.size(); k++)
+	//std::cout << tree.getArc(switches[k]).getNumber() << endl;
+	//std::cout <<  tree.getArc(switches[k]).getSource() << "\t" <<  tree.getArc(switches[k]).getTarget() << endl;
+
+	//clearSwitches();
+
+	std::cout << "Total time: = " << duration.count() / 1000.0 << " secs"
+			<< endl;
+	std::cout << "DP state accesses: = " << recursion + recursionTilde << endl;
+	std::cout << "DP unique states: = " << uniquedpstate << endl;
 
 }
+
+
 
 void SwitchesDP::run(unsigned kmax, unsigned limit_time) {
 	auto start = std::chrono::high_resolution_clock::now();
 	auto stop = std::chrono::high_resolution_clock::now();
 	auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
 			stop - start);
+
 	for (unsigned k = 0; k < kmax && duration.count() < limit_time * 1000;
 			k++) {
 		auto partialstart = std::chrono::high_resolution_clock::now();
@@ -308,25 +373,26 @@ void SwitchesDP::run(unsigned kmax, unsigned limit_time) {
 				std::chrono::milliseconds>(stop - partialstart);
 		duration = std::chrono::duration_cast<std::chrono::milliseconds>(
 				stop - start);
-		
-		std::cout << fixed << std::setprecision(2) << "k = " << k << " \t ENS = " << minENS; //<< endl;
-		recoverSwitches(tree.getRoot(), tree.getRoot(), k);
-		std::cout << " switches in: ";
-		std::cout << " : ";
-		std::copy(switches.begin(), switches.end(),
-				std::ostream_iterator<Edge>(std::cout, ", "));
-		std::cout << std::setprecision(3) << " time: " << partialduration.count() / 1000.0 << " secs" << endl;
-//				<< "memoENS.size(): " << memoENS.size()  << " memoENStilde.size(): " << memoENStilde.size() << endl;
-//		recoverSwitches(tree.getRoot(), tree.getRoot(), k);
-//		std::cout << "switches in arcs: " << switches.size() << std::endl;
-//		for(unsigned k = 0; k < switches.size(); k++)
-//			std::cout <<  tree.getArc(switches[k]).getSource() << "\t" <<  tree.getArc(switches[k]).getTarget() << endl;
 
-		clearSwitches();
+		std::cout << fixed << std::setprecision(2) << "k = " << k << " \t ENS = " << minENS; //<< endl;
+//		recoverSwitches(tree.getRoot(), tree.getRoot(), k);
+//		std::cout << " switches in: ";
+//		std::cout << " : ";
+//		std::copy(switches.begin(), switches.end(),
+//				std::ostream_iterator<Edge>(std::cout, ", "));
+		std::cout << std::setprecision(3) << " time: " << partialduration.count() / 1000.0 << " secs" << endl;
+
+		//clearSwitches();
 
 	}
 	std::cout << "Total time: = " << duration.count() / 1000.0 << " secs"
 			<< endl;
-
+//	std::cout << "DP state accesses: = " << recursion + recursionTilde	<< endl;
+//	std::cout << "DP unique states: = " << uniquedpstate	<< endl;
+//	std::cout << "E: = " <<  numExhaustive	<< endl;
+//	std::cout << "N: = " <<  numSolved	<< endl;
+//	std::cout << "P: = " <<  numPredictor	<< endl;
+//	std::cout << "C: = " <<  numCorrective	<< endl;
+//	std::cout << "H: = " <<  numOptPredictor	<< endl;
 }
 
